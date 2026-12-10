@@ -4,7 +4,8 @@
 Приложение устанавливается на экран телефона как PWA.
 
 - `index.html`, `app.js`, `style.css`, `sw.js`: само приложение, без сборки и зависимостей.
-- `scripts/scrape.py`: собирает цены с letadegviela.lv, нефть с Yahoo Finance, пишет `data/*.json`.
+- `scripts/scrape.py`: собирает цены с официальных страниц Viada, Circle K и Virši, нефть с Yahoo Finance, пишет `data/*.json`. До 5 декабря 2026 источником был letadegviela.lv; его правила запрещают автоматический сбор без письменного разрешения.
+- `scripts/stations.json`: список станций с координатами.
 - `data/report.json`: утренний отчёт (самое дешёвое сегодня и разница со вчера).
 - `.github/workflows/update.yml`: сбор данных по расписанию и публикация на GitHub Pages.
 

@@ -1,8 +1,14 @@
 #!/usr/bin/env python3
 """Degvielas Radars: collects fuel prices for Latvia and writes data/*.json.
 
-Source: letadegviela.lv (server-rendered HTML). One polite request per page,
-roughly 45 pages per run. Output files:
+Sources: the public price pages of the fuel chains themselves (Viada, Circle K,
+Virši). One request per chain per run. A chain page lists the chain's LOWEST
+price for each fuel and the stations that have it, so those stations get an
+exact price ("station") and the other stations of the chain an estimate ("min").
+Chains without a readable price page (Neste, KOOL, Straujupīte) are not shown:
+an old price is worse than no price.
+
+Station coordinates come from scripts/stations.json. Output files:
 
   data/prices.json   current stations + prices (what the app reads)
   data/history.json  one record per day per scope (min / avg per fuel)
@@ -18,15 +24,14 @@ import json
 import re
 import sys
 import time
-import urllib.error
+import unicodedata
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from bs4 import BeautifulSoup
 
-BASE = "https://letadegviela.lv"
 UA = (
     "DegvielasRadars/1.0 (personal price tracker; "
     "https://github.com/digitalcreatorhub/degvievas-radars)"
@@ -34,15 +39,8 @@ UA = (
 RIGA_TZ = ZoneInfo("Europe/Riga")
 ROOT = Path(__file__).resolve().parent.parent
 DATA = ROOT / "data"
+STATIONS = ROOT / "scripts" / "stations.json"
 
-FUEL_BY_LABEL = {
-    "95": "95",
-    "98": "98",
-    "D": "diesel",
-    "D+": "dplus",
-    "LPG": "lpg",
-    "CNG": "cng",
-}
 FUEL_ORDER = ["95", "98", "diesel", "dplus", "lpg", "cng"]
 # Kinds that tell what is actually posted at the pump.
 EXACT_KINDS = {"station", "network", "user"}
@@ -50,8 +48,29 @@ USER_MAX_AGE_H = 72  # driver-entered prices older than this are not "exact"
 # LPG and CNG prices move slowly and drivers report them rarely.
 USER_MAX_AGE_BY_FUEL = {"lpg": 21 * 24, "cng": 21 * 24}
 HISTORY_DAYS = 180
-SLEEP_BETWEEN = 1.2
-CRAWL_BUDGET_S = 420  # stop crawling after this; unfinished cities keep their previous data
+KEEP_FAILED_H = 72  # a chain whose page fails keeps its last prices (marked stale) this long
+
+# "labels": product name on the page (lower case) -> fuel. Other products are ignored.
+# "exact_days": prices dated earlier than this are shown only as an estimate.
+SOURCES = {
+    "viada": {
+        "url": "https://www.viada.lv/zemakas-degvielas-cenas/",
+        "labels": {"95 multi fx": "95", "98 multi fx": "98", "d": "diesel",
+                   "d multi fx": "diesel", "gāze": "lpg"},
+        "exact_days": None,
+    },
+    "circle-k": {
+        "url": "https://www.circlek.lv/degviela-miles/degvielas-cenas",
+        "labels": {"95miles": "95", "98miles+": "98", "dmiles": "diesel",
+                   "dmiles+": "dplus", "autogāze": "lpg"},
+        "exact_days": None,
+    },
+    "virsi": {
+        "url": "https://www.virsi.lv/en/private/fuel/fuel-price",
+        "labels": {"diesel fuel": "diesel", "95e gasoline": "95", "98e gasoline": "98", "lpg": "lpg"},
+        "exact_days": 7,
+    },
+}
 
 
 # ---------------------------------------------------------------- fetching
@@ -85,10 +104,16 @@ def fetch(url: str, retries: int = 3, timeout: int = 30) -> str:
 # ----------------------------------------------------------------- parsing
 
 PRICE_RE = re.compile(r"(\d+)[.,](\d{2,3})")
-CHANGED_RE = re.compile(r"cena mainīta\s+(\d{1,2})\.(\d{1,2})\.\s+(\d{1,2}):(\d{2})")
-AGO_RE = re.compile(r"(?:pirms|·)\s*(\d+)\s*(min|h)\b")
-LL_RE = re.compile(r"ll=(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)")
-COLOR_RE = re.compile(r"background:\s*(#[0-9a-fA-F]{3,8})")
+DATE_RE = re.compile(r"(?:spēkā no|renewed|updated|atjaunotas?)\D{0,30}(\d{1,2})\.(\d{1,2})\.(\d{4})", re.I)
+# Virši has no table: "<product> <price> <address or 'All Virši stations'>", repeated.
+VIRSI_PRODUCTS = r"(?:Diesel fuel|AD|95E Gasoline|98E Gasoline|CNG|CBG|LNG|LPG|AdBLUE|CCS|CHAdeMO|Electric)"
+VIRSI_RE = re.compile(
+    rf"(?<!\w)({VIRSI_PRODUCTS})\s+(\d\.\d{{3}})(?:\s*(?:EUR|€)(?:/\w+)?)?\s+(.{{0,200}}?)(?=(?<!\w){VIRSI_PRODUCTS}(?!\w)|$)"
+)
+STREET_TYPES = {
+    "iela": "iela", "gatve": "gatve", "bulvaris": "bulvaris", "prospekts": "prospekts",
+    "soseja": "soseja", "cels": "cels", "dambis": "dambis", "laukums": "laukums",
+}
 
 
 def parse_price(text: str) -> float | None:
@@ -99,286 +124,172 @@ def parse_price(text: str) -> float | None:
     return round(value, 3) if 0.3 <= value <= 4.5 else None
 
 
-def parse_changed(title: str, now: datetime) -> str | None:
-    """'cena mainīta 23.10. 07:20' -> ISO local time, year inferred."""
-    m = CHANGED_RE.search(title or "")
+def squash(text: str) -> str:
+    """One-line text; zero-width characters that CMS editors leave behind are removed."""
+    text = re.sub("[\u200b\u200c\u200d\u2060\ufeff\u00ad]", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def fold(text: str) -> str:
+    """Lower case without diacritics and punctuation: 'Kārļa Ulmaņa g. 67' -> 'karla ulmana g 67'."""
+    plain = "".join(c for c in unicodedata.normalize("NFD", text) if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", plain.lower()).strip()
+
+
+def parse_date(text: str, today: date) -> str | None:
+    m = DATE_RE.search(text)
     if not m:
         return None
-    day, month, hour, minute = (int(x) for x in m.groups())
     try:
-        dt = datetime(now.year, month, day, hour, minute, tzinfo=RIGA_TZ)
+        found = date(int(m.group(3)), int(m.group(2)), int(m.group(1)))
     except ValueError:
         return None
-    if dt > now + timedelta(days=1):
-        dt = dt.replace(year=now.year - 1)
-    return dt.strftime("%Y-%m-%dT%H:%M")
+    return found.isoformat() if found <= today + timedelta(days=1) else None
 
 
-def classify(pc_text: str, title: str, classes: list[str]) -> str:
-    """station = this station's own price; network = one price for every
-    station of the chain; min = the chain's lowest price (this station may be
-    higher); user = entered by a driver."""
-    text = (pc_text or "").lower()
-    title_l = (title or "").lower()
-    if "pc-user" in classes or "lietotāju" in text:
-        return "user"
-    if "tīkls nosaka vienu cenu" in title_l or text.startswith(("tīkla cena", "tīkls")):
-        return "network"
-    if "zemākā" in text or "var būt augstāka" in title_l:
-        return "min"
-    if "šīs dus" in text or "šo cenu šai dus" in title_l:
-        return "station"
-    return "min"  # unknown wording: treat as an estimate, never as exact
-
-
-def _tip(el) -> str:
-    """Tooltip text: a title attribute (older markup) or a nested .pct span (newer markup)."""
-    if el is None:
-        return ""
-    tip = el.select_one(".pct")
-    return el.get("title") or (tip.get_text(" ", strip=True) if tip else "")
-
-
-def _own_text(el) -> str:
-    """Visible text of an element without its tooltip and stale-warning children."""
-    if el is None:
-        return ""
-    return " ".join(t.strip() for t in el.find_all(string=True, recursive=False) if t.strip())
-
-
-def price_cell(price_el, pc_el, shared_pc, now: datetime) -> dict | None:
-    if price_el is None:
-        return None
-    price = parse_price(next(price_el.stripped_strings, ""))
-    if price is None:
-        return None
-    pc = pc_el or shared_pc
-    pc_text = _own_text(pc)
-    title = _tip(pc) or _tip(price_el)
-    classes = pc.get("class", []) if pc else []
-    entry = {"p": price, "k": classify(pc_text, title, classes)}
-    changed = parse_changed(title, now)
-    if changed:
-        entry["ch"] = changed
-    m = AGO_RE.search(pc_text)
-    if m:
-        n, unit = int(m.group(1)), m.group(2)
-        entry["ago"] = n if unit == "min" else n * 60
-    return entry
-
-
-def parse_page(html: str, now: datetime | None = None) -> dict:
-    """Parse one letadegviela.lv listing page."""
-    now = now or datetime.now(RIGA_TZ)
+def parse_source(slug: str, html: str, today: date) -> dict:
+    """-> {"date": "2026-12-10" | None, "offers": [{"fuel", "p", "where"}]}"""
     soup = BeautifulSoup(html, "html.parser")
-    chains: dict[str, dict] = {}
-    stations: list[dict] = []
-
-    for card in soup.select("div.bc"):
-        slug = (card.get("id") or "").removeprefix("b-")
-        name_el = card.select_one("h3.bn")
-        if not slug or name_el is None:
-            continue
-        dot = card.select_one(".bd")
-        color_m = COLOR_RE.search(dot.get("style", "")) if dot else None
-        chain_prices: dict[str, dict] = {}
-        shared_pc = card.select_one(".npcap .pc")
-        for tr in card.select("table.np tr[data-fuel]"):
-            label_el = tr.select_one(".lb2")
-            fuel = FUEL_BY_LABEL.get(label_el.get_text(strip=True)) if label_el else None
-            if not fuel:
-                continue
-            cell = price_cell(tr.select_one("td.npv"), tr.select_one(".pc"), shared_pc, now)
-            if cell:
-                chain_prices[fuel] = cell
-        multi = len(card.select("div.sr")) > 1
-        if multi:
-            # The brand table shows the lowest driver-entered price; it is
-            # not the price of each station, so stations get it as an estimate.
-            station_defaults = {
-                f: ({**c, "k": "min"} if c["k"] == "user" else c) for f, c in chain_prices.items()
-            }
-        else:
-            station_defaults = chain_prices
-        chains[slug] = {
-            "name": name_el.get_text(strip=True),
-            "color": color_m.group(1) if color_m else "#888888",
-            "prices": chain_prices,
-        }
-
-        for sr in card.select("div.sr"):
-            addr_el = sr.select_one(".sa")
-            wb = sr.select_one("a.wb")
-            if addr_el is None or wb is None:
-                continue
-            ll = LL_RE.search(wb.get("href", ""))
-            if not ll:
-                continue
-            lat, lng = float(ll.group(1)), float(ll.group(2))
-            sells = [
-                FUEL_BY_LABEL[b.get_text(strip=True)]
-                for b in sr.select(".fb .fbg")
-                if b.get_text(strip=True) in FUEL_BY_LABEL
-            ]
-            own: dict[str, dict] = {}
-            for spl in sr.select(".spl"):
-                label_el = spl.select_one(".lb2")
-                fuel = FUEL_BY_LABEL.get(label_el.get_text(strip=True)) if label_el else None
-                if not fuel:
-                    continue
-                cell = price_cell(spl.select_one(".spv"), spl.select_one(".pc"), None, now)
-                if cell:
-                    own[fuel] = cell
-            fuels: dict[str, dict] = {}
-            for fuel in sells:
-                if fuel in own:
-                    fuels[fuel] = own[fuel]
-                elif fuel in station_defaults:
-                    fuels[fuel] = dict(station_defaults[fuel])
-            for fuel, cell in own.items():  # priced but not listed as sold
-                fuels.setdefault(fuel, cell)
-            stations.append(
-                {
-                    "id": f"{slug}:{lat:.5f},{lng:.5f}",
-                    "chain": slug,
-                    "address": addr_el.get_text(strip=True),
-                    "lat": lat,
-                    "lng": lng,
-                    "sells": sells,
-                    "fuels": fuels,
-                }
-            )
-
-    updated = None
-    m = re.search(r"atjaunots\s+(\d{1,2}:\d{2})", soup.get_text(" "))
-    if m:
-        updated = m.group(1)
-
-    def links(selector_part: str, exclude: str | None = None):
-        out = []
-        for a in soup.select("a[href]"):
-            href = a["href"]
-            if selector_part in href and (exclude is None or exclude not in href):
-                out.append(a)
-        return out
-
-    cities = []
-    for a in links("city=", exclude="area="):
-        slug = re.search(r"city=([a-z0-9-]+)", a["href"])
-        if slug and slug.group(1) not in {c["slug"] for c in cities}:
-            cities.append({"slug": slug.group(1), "name": _clean_label(a)})
-    areas = []
-    for a in links("area="):
-        m_area = re.search(r"area=([a-z0-9-]+)", a["href"])
-        m_city = re.search(r"city=([a-z0-9-]+)", a["href"])
-        if m_area and m_area.group(1) not in {x["slug"] for x in areas}:
-            areas.append(
-                {
-                    "slug": m_area.group(1),
-                    "city": m_city.group(1) if m_city else "riga",
-                    "name": _clean_label(a),
-                }
-            )
-    return {
-        "chains": chains,
-        "stations": stations,
-        "source_updated": updated,
-        "cities": cities,
-        "areas": areas,
-    }
+    for el in soup(["script", "style", "noscript"]):
+        el.decompose()
+    labels = SOURCES[slug]["labels"]
+    text = squash(soup.get_text(" "))
+    rows: list[tuple[str, str, str]] = []
+    if slug == "virsi":
+        rows = [m.groups() for m in VIRSI_RE.finditer(text)]
+    else:
+        for tr in soup.select("tr"):
+            cells = [squash(c.get_text(" ")) for c in tr.find_all(["td", "th"])]
+            if len(cells) >= 3:
+                rows.append((cells[0], cells[1], " ".join(cells[2:])))
+    offers = []
+    for label, price_text, where in rows:
+        fuel = labels.get(label.lower())
+        price = parse_price(price_text)
+        if fuel and price:
+            offers.append({"fuel": fuel, "p": price, "where": where})
+    missing = {"95", "diesel"} - {o["fuel"] for o in offers}
+    if missing:
+        raise RuntimeError(f"{slug}: page has no price for {sorted(missing)}; the layout may have changed")
+    return {"date": parse_date(text, today), "offers": offers}
 
 
-def _clean_label(a) -> str:
-    for span in a.find_all("span"):
-        span.extract()
-    return re.sub(r"\s+", " ", a.get_text(" ", strip=True)).strip()
+def address_pattern(address: str) -> re.Pattern | None:
+    """Matches this station's street and house number inside a folded page text.
+
+    Only the last word of the street name is used, because pages shorten the
+    first one ('G.Astras iela 7' is 'Gunāra Astras iela 7')."""
+    m = re.match(r"(.+?) (\d+ ?[a-z]?)(?: |$)", fold(address))
+    if not m:
+        return None
+    words = m.group(1).split()
+    kind = STREET_TYPES.get(words[-1])
+    if kind:
+        words = words[:-1]
+    if not words:
+        return None
+    number = re.sub(r"(\d+) ?([a-z]?)", r"\1 ?\2", m.group(2))
+    kinds = f"(?:{kind}|street)" if kind else "(?:street)?"
+    return re.compile(rf"\b{re.escape(words[-1])} {kinds} ?{number}\b")
 
 
-# ---------------------------------------------------------------- crawling
+def listed_stations(where: str, stations: list[dict], city_names: dict[str, str]) -> set[str]:
+    """Ids of the chain's stations named in the text. If one address fits stations in
+    several towns, the town named in the text wins, then Rīga."""
+    text = fold(where)
+    hits: dict[str, list[dict]] = {}
+    for st in stations:
+        pattern = address_pattern(st["address"])
+        m = pattern.search(text) if pattern else None
+        if m:
+            hits.setdefault(m.group(0), []).append(st)
+    found = set()
+    for address, group in hits.items():
+        if len(group) > 1:
+            after = text.split(address, 1)[1].strip()
+            named = [s for s in group if after.startswith(fold(city_names.get(s["city"], s["city"])))]
+            group = named or [s for s in group if s["city"] == "riga"]
+        found.update(s["id"] for s in group)
+    return found
 
-def crawl(now: datetime, previous: dict | None) -> dict:
-    deadline = time.monotonic() + CRAWL_BUDGET_S
-    home = parse_page(fetch(BASE + "/"), now)
-    if len(home["stations"]) < 50:
-        raise RuntimeError(f"home page parsed only {len(home['stations'])} stations")
-    time.sleep(SLEEP_BETWEEN)
 
-    cities = [c for c in home["cities"] if c["slug"] != "riga"]
-    city_names = {c["slug"]: c["name"] for c in home["cities"]}
-    city_names.setdefault("riga", "Rīga")
+def price_chain(slug: str, page: dict, stations: list[dict], city_names: dict[str, str], today: date) -> None:
+    """Fill st["fuels"] for every station of one chain."""
+    max_days = SOURCES[slug]["exact_days"]
+    dated = date.fromisoformat(page["date"]) if page["date"] else None
+    # A source with an age limit must prove its age; without a date it is an estimate.
+    fresh = max_days is None or (dated is not None and (today - dated).days <= max_days)
+    extra = {"ch": f"{page['date']}T00:00"} if page["date"] else {}
+    lowest: dict[str, dict] = {}
+    exact: dict[tuple[str, str], float] = {}
+    for offer in page["offers"]:
+        fuel, price = offer["fuel"], offer["p"]
+        everywhere = fold(offer["where"]).startswith("all ")
+        if fuel not in lowest or price < lowest[fuel]["p"]:
+            lowest[fuel] = {"p": price, "k": "network" if everywhere and fresh else "min", **extra}
+        if fresh and not everywhere:
+            for sid in listed_stations(offer["where"], stations, city_names):
+                exact[sid, fuel] = min(price, exact.get((sid, fuel), price))
+    for st in stations:
+        st["fuels"] = {}
+        for fuel in FUEL_ORDER:
+            if (st["id"], fuel) in exact:
+                st["fuels"][fuel] = {"p": exact[st["id"], fuel], "k": "station", **extra}
+            elif fuel in st["sells"] and fuel in lowest:
+                st["fuels"][fuel] = dict(lowest[fuel])
 
-    stations: dict[str, dict] = {}
-    chains: dict[str, dict] = {}
+
+# -------------------------------------------------------------- collecting
+
+def collect(now: datetime, previous: dict | None, get=fetch) -> dict:
+    base = json.loads(STATIONS.read_text(encoding="utf-8"))
+    city_names = {c["slug"]: c["name"] for c in base["cities"]}
+    stamp = now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    old = {s["id"]: s for s in (previous or {}).get("stations", [])}
+    checked_before = (previous or {}).get("checked", {})
+    checked: dict[str, str] = {}
     failed: list[str] = []
-
-    def absorb(page: dict, city: str):
-        for slug, chain in page["chains"].items():
-            chains.setdefault(slug, {"name": chain["name"], "color": chain["color"]})
-        for st in page["stations"]:
-            existing = stations.get(st["id"])
-            if existing is None:
-                st["city"] = city
-                st["areas"] = []
-                stations[st["id"]] = st
-
-    absorb(home, "riga")
-    for city in cities:
-        if time.monotonic() > deadline:
-            print(f"warn: crawl budget used up, skipping {city['slug']}", file=sys.stderr)
-            failed.append(city["slug"])
-            continue
+    stations: list[dict] = []
+    for slug, source in SOURCES.items():
+        mine = [dict(s) for s in base["stations"] if s["chain"] == slug]
         try:
-            page = parse_page(fetch(f"{BASE}/?city={city['slug']}", retries=2, timeout=20), now)
-            absorb(page, city["slug"])
+            page = parse_source(slug, get(source["url"]), now.date())
+            price_chain(slug, page, mine, city_names, now.date())
+            checked[slug] = stamp
+            print(f"{slug}: {len(page['offers'])} prices dated {page['date']}, "
+                  f"{sum(any(c['k'] == 'station' for c in s['fuels'].values()) for s in mine)} stations named")
         except RuntimeError as exc:
-            print(f"warn: {city['slug']}: {exc}", file=sys.stderr)
-            failed.append(city["slug"])
-        time.sleep(SLEEP_BETWEEN)
-
-    areas = []
-    for area in home["areas"]:
-        if time.monotonic() > deadline:
-            print("warn: crawl budget used up, skipping remaining areas", file=sys.stderr)
-            break
-        try:
-            page = parse_page(fetch(f"{BASE}/?area={area['slug']}&city={area['city']}", retries=2, timeout=20), now)
-        except RuntimeError as exc:
-            print(f"warn: area {area['slug']}: {exc}", file=sys.stderr)
-            time.sleep(SLEEP_BETWEEN)
-            continue
-        count = 0
-        for st in page["stations"]:
-            target = stations.get(st["id"])
-            if target is not None and area["slug"] not in target["areas"]:
-                target["areas"].append(area["slug"])
-                count += 1
-        areas.append({**area, "count": count})
-        time.sleep(SLEEP_BETWEEN)
-
-    # Keep the previous snapshot for cities that failed this time.
-    if previous and failed:
-        for st in previous.get("stations", []):
-            if st.get("city") in failed and st["id"] not in stations:
+            print(f"warn: {slug}: {exc}", file=sys.stderr)
+            failed.append(slug)
+            last = checked_before.get(slug)
+            if not last or now - datetime.fromisoformat(last.replace("Z", "+00:00")) > timedelta(hours=KEEP_FAILED_H):
+                continue
+            checked[slug] = last
+            for st in mine:
+                st["fuels"] = old.get(st["id"], {}).get("fuels", {})
                 st["stale"] = True
-                stations[st["id"]] = st
+        stations.extend(s for s in mine if s["fuels"])
+    if len(failed) == len(SOURCES):
+        raise RuntimeError("no chain page could be read")
 
     counts: dict[str, int] = {}
-    for st in stations.values():
+    for st in stations:
         counts[st["city"]] = counts.get(st["city"], 0) + 1
-    city_list = [
-        {"slug": slug, "name": city_names.get(slug, slug.title()), "count": n}
-        for slug, n in sorted(counts.items(), key=lambda kv: (kv[0] != "riga", -kv[1]))
-    ]
+    areas = [{**a, "count": sum(a["slug"] in s["areas"] for s in stations)} for a in base["areas"]]
     return {
         "schema": 1,
-        "generated_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "source": {"name": "letadegviela.lv", "url": BASE},
-        "source_updated": home["source_updated"],
-        "cities": city_list,
-        "areas": areas,
-        "chains": chains,
-        "stations": sorted(stations.values(), key=lambda s: (s["city"], s["chain"], s["address"])),
-        "failed_cities": failed,
+        "generated_at": stamp,
+        "source": {"name": ", ".join(base["chains"][s]["name"] for s in SOURCES),
+                   "urls": {slug: s["url"] for slug, s in SOURCES.items()}},
+        "checked": checked,
+        "cities": [
+            {"slug": slug, "name": city_names.get(slug, slug.title()), "count": n}
+            for slug, n in sorted(counts.items(), key=lambda kv: (kv[0] != "riga", -kv[1]))
+        ],
+        "areas": [a for a in areas if a["count"]],
+        "chains": base["chains"],
+        "stations": sorted(stations, key=lambda s: (s["city"], s["chain"], s["address"])),
+        "failed_chains": failed,
     }
 
 
@@ -402,6 +313,8 @@ def scope_stats(stations: list[dict], now: datetime) -> dict:
     for fuel in FUEL_ORDER:
         exact = []
         for st in stations:
+            if st.get("stale"):
+                continue
             cell = st["fuels"].get(fuel)
             if cell and is_exact(cell, now, fuel):
                 exact.append((cell["p"], st))
@@ -458,7 +371,9 @@ FUEL_NAME_RU = {
 def build_report(prices: dict, history: dict, now: datetime, scope: str = "riga") -> dict:
     today = now.strftime("%Y-%m-%d")
     days = sorted(d for d in history["days"] if d < today)
-    prev = history["days"][days[-1]].get(scope, {}) if days else {}
+    # After a gap in the data "yesterday" does not exist, so there is nothing to compare with.
+    yesterday = (now - timedelta(days=1)).strftime("%Y-%m-%d")
+    prev = history["days"].get(yesterday, {}).get(scope, {})
     cur = history["days"][today].get(scope, {})
     by_id = {s["id"]: s for s in prices["stations"]}
     fuels: dict[str, dict] = {}
@@ -591,7 +506,7 @@ def main() -> int:
         except json.JSONDecodeError:
             previous = None
 
-    prices = crawl(now, previous)
+    prices = collect(now, previous)
     write_json(prices_path, prices)
     history = update_history(DATA / "history.json", prices, now)
     write_json(DATA / "history.json", history)
@@ -603,7 +518,7 @@ def main() -> int:
 
     print(
         f"ok: {len(prices['stations'])} stations, {len(prices['cities'])} cities, "
-        f"{len(prices['areas'])} areas, failed={prices['failed_cities']}, oil={'yes' if oil else 'no'}"
+        f"{len(prices['areas'])} areas, failed={prices['failed_chains']}, oil={'yes' if oil else 'no'}"
     )
     return 0
 

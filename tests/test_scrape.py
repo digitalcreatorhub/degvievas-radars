@@ -1,6 +1,8 @@
+"""The fixtures repeat the text and table order of the chain pages on 2026-12-10;
+the HTML tags around them are simplified."""
 import sys
 import unittest
-from datetime import datetime
+from datetime import date, datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -8,157 +10,139 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import scrape  # noqa: E402
 
-NOW = datetime(2026, 10, 24, 9, 0, tzinfo=scrape.RIGA_TZ)
-HTML = (ROOT / "tests" / "fixtures" / "riga_sample.html").read_text(encoding="utf-8")
+NOW = datetime(2026, 12, 10, 15, 0, tzinfo=scrape.RIGA_TZ)
+PAGES = {s["url"]: (ROOT / "tests" / "fixtures" / f"{slug}.html").read_text(encoding="utf-8")
+         for slug, s in scrape.SOURCES.items()}
 
 
-class ParseTests(unittest.TestCase):
+def run(now=NOW, previous=None, broken=()):
+    def get(url):
+        if any(scrape.SOURCES[slug]["url"] == url for slug in broken):
+            raise RuntimeError("HTTP 403")
+        return PAGES[url]
+    return scrape.collect(now, previous, get)
+
+
+def station(prices, chain, address):
+    return next(s for s in prices["stations"] if s["chain"] == chain and s["address"].startswith(address))
+
+
+class CollectTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.page = scrape.parse_page(HTML, NOW)
-        cls.by_addr = {s["address"]: s for s in cls.page["stations"]}
+        cls.prices = run()
 
-    def test_counts_and_meta(self):
-        self.assertEqual(len(self.page["stations"]), 8)
-        self.assertEqual(set(self.page["chains"]), {"viada", "neste", "straujupite", "lpg"})
-        self.assertEqual(self.page["source_updated"], "08:41")
-        self.assertEqual(self.page["chains"]["viada"]["color"], "#E31E24")
+    def fuel(self, chain, address, fuel):
+        cell = station(self.prices, chain, address)["fuels"][fuel]
+        return cell["p"], cell["k"]
 
-    def test_navigation_discovery(self):
-        self.assertEqual([c["slug"] for c in self.page["cities"]], ["jurmala", "jelgava"])
-        self.assertEqual(self.page["cities"][0]["name"], "Jūrmala")
-        self.assertEqual([a["slug"] for a in self.page["areas"]], ["centrs-vecriga", "imanta-zolitude"])
-        self.assertEqual(self.page["areas"][0]["name"], "Centrs / Vecrīga")
-        self.assertEqual(self.page["areas"][0]["city"], "riga")
+    def test_named_stations_get_an_exact_price(self):
+        self.assertEqual(self.fuel("viada", "Kārļa Ulmaņa gatve 67", "95"), (1.547, "station"))
+        self.assertEqual(self.fuel("viada", "Zemnieku iela 58", "diesel"), (1.747, "station"))
+        self.assertEqual(self.fuel("viada", "Andreja Saharova iela 10", "lpg"), (1.117, "station"))
+        self.assertEqual(self.fuel("circle-k", "Anniņmuižas bulvāris 25A", "98"), (1.664, "station"))
+        self.assertEqual(self.fuel("circle-k", "Tvaika iela 2A", "dplus"), (1.954, "station"))
 
-    def test_station_own_price(self):
-        st = self.by_addr["Andreja Saharova iela 10, Rīga"]
-        self.assertEqual(st["fuels"]["95"]["p"], 1.847)
-        self.assertEqual(st["fuels"]["95"]["k"], "station")
-        self.assertEqual(st["fuels"]["95"]["ch"], "2026-10-23T07:20")
-        self.assertEqual(st["fuels"]["95"]["ago"], 60)
-        self.assertAlmostEqual(st["lat"], 56.9349)
+    def test_every_named_address_is_found_once(self):
+        named = lambda chain, fuel: sorted(
+            s["address"] for s in self.prices["stations"]
+            if s["chain"] == chain and s["fuels"].get(fuel, {}).get("k") == "station")
+        self.assertEqual(len(named("viada", "95")), 6)
+        self.assertEqual(len(named("viada", "diesel")), 5)
+        self.assertEqual(len(named("circle-k", "95")), 2)
+        self.assertEqual(len(named("circle-k", "diesel")), 3)
+        self.assertEqual(len(named("circle-k", "lpg")), 1)
 
-    def test_chain_minimum_is_an_estimate(self):
-        st = self.by_addr["Apuzes iela 47, Rīga"]
-        self.assertEqual(st["fuels"]["95"]["p"], 1.847)
-        self.assertEqual(st["fuels"]["95"]["k"], "min")
-        st = self.by_addr["Jenotu iela 19, Rīga"]
-        self.assertEqual(st["fuels"]["95"]["k"], "min")
-        self.assertEqual(st["fuels"]["95"]["ago"], 58)
+    def test_other_stations_get_an_estimate(self):
+        self.assertEqual(self.fuel("viada", "Krasta iela 78", "95"), (1.547, "min"))
+        self.assertEqual(self.fuel("circle-k", "Krasta iela 47", "diesel"), (1.824, "min"))
 
-    def test_station_override_beats_chain_price(self):
-        st = self.by_addr["Dārzciema iela 62, Rīga"]
-        self.assertEqual(st["fuels"]["diesel"]["p"], 2.054)
-        self.assertEqual(st["fuels"]["diesel"]["k"], "station")
-        self.assertEqual(st["fuels"]["95"]["k"], "min")
+    def test_station_price_beats_chain_minimum(self):
+        self.assertEqual(self.fuel("viada", "Dārzciema iela 62", "diesel"), (1.884, "station"))
 
-    def test_network_price_is_exact_for_every_station(self):
-        st = self.by_addr["Katoļu iela 4, Rīga"]
-        self.assertEqual(st["fuels"]["95"], {"p": 1.903, "k": "network", "ch": "2026-10-23T10:10", "ago": 1380})
-        self.assertEqual(st["fuels"]["diesel"]["p"], 2.006)
+    def test_old_virsi_prices_are_only_an_estimate(self):
+        self.assertEqual(self.fuel("virsi", "Brīvības gatve 297", "95"), (1.709, "min"))
+        fresh = run(NOW.replace(day=3))
+        cell = station(fresh, "virsi", "Brīvības gatve 297")["fuels"]
+        self.assertEqual((cell["diesel"]["p"], cell["diesel"]["k"]), (1.834, "station"))
+        self.assertEqual(station(fresh, "virsi", "Lubānas iela 102a")["fuels"]["lpg"]["k"], "network")
 
-    def test_user_price_and_fuel_without_price(self):
-        st = self.by_addr["Brīvības gatve 386, Rīga"]
-        self.assertEqual(st["fuels"]["lpg"]["k"], "user")
-        self.assertEqual(st["fuels"]["lpg"]["p"], 0.941)
-        self.assertNotIn("98", st["fuels"])
+    def test_dates(self):
+        self.assertEqual(station(self.prices, "viada", "Krasta iela 78")["fuels"]["95"]["ch"], "2026-12-10T00:00")
+        self.assertEqual(station(self.prices, "circle-k", "Krasta iela 47")["fuels"]["95"]["ch"], "2026-12-04T00:00")
 
-    def test_brand_wide_driver_price_is_only_an_estimate(self):
-        no_price = self.by_addr["Ganību dambis 29a"]["fuels"]["lpg"]
-        self.assertEqual((no_price["p"], no_price["k"]), (0.93, "min"))
-        own = self.by_addr["Skanstes iela 48"]["fuels"]["lpg"]
-        self.assertEqual((own["p"], own["k"]), (0.905, "user"))
+    def test_chains_without_a_source_are_not_shown(self):
+        self.assertEqual({s["chain"] for s in self.prices["stations"]}, {"viada", "circle-k", "virsi"})
 
-    def test_lpg_driver_price_stays_exact_for_weeks(self):
-        own = self.by_addr["Skanstes iela 48"]["fuels"]["lpg"]
-        self.assertTrue(scrape.is_exact(own, NOW, "lpg"))
-        old = {**own, "ch": "2026-09-20T09:00"}
-        self.assertFalse(scrape.is_exact(old, NOW, "lpg"))
-        self.assertFalse(scrape.is_exact({**own, "ch": "2026-10-10T09:00"}, NOW, "95"))
 
-    def test_year_rollover(self):
-        jan = datetime(2027, 1, 2, 9, 0, tzinfo=scrape.RIGA_TZ)
-        self.assertEqual(scrape.parse_changed("cena mainīta 31.12. 23:10", jan), "2026-12-31T23:10")
+class FailureTests(unittest.TestCase):
+    def test_failed_chain_keeps_stale_prices_then_disappears(self):
+        first = run()
+        later = run(NOW.replace(day=11), first, broken=["viada"])
+        self.assertEqual(later["failed_chains"], ["viada"])
+        st = station(later, "viada", "Kārļa Ulmaņa gatve 67")
+        self.assertTrue(st["stale"])
+        self.assertEqual(st["fuels"]["95"]["p"], 1.547)
+        self.assertEqual(scrape.scope_stats(later["stations"], NOW)["95"]["chain"], "circle-k")
+        gone = run(NOW.replace(day=14), later, broken=["viada"])
+        self.assertNotIn("viada", {s["chain"] for s in gone["stations"]})
 
+    def test_prices_of_the_old_source_are_never_reused(self):
+        old = {"stations": [{**s, "fuels": {"95": {"p": 1.0, "k": "station"}}} for s in run()["stations"]]}
+        self.assertNotIn("viada", {s["chain"] for s in run(previous=old, broken=["viada"])["stations"]})
+
+    def test_all_failed_is_an_error(self):
+        with self.assertRaises(RuntimeError):
+            run(broken=list(scrape.SOURCES))
+
+    def test_changed_layout_is_an_error(self):
+        with self.assertRaises(RuntimeError):
+            scrape.parse_source("viada", "<table><tr><td>a</td><td>b</td><td>c</td></tr></table>", NOW.date())
+
+
+class HelperTests(unittest.TestCase):
     def test_price_sanity(self):
         self.assertEqual(scrape.parse_price("1.847\xa0€"), 1.847)
         self.assertIsNone(scrape.parse_price("—"))
         self.assertIsNone(scrape.parse_price("9.999 €"))
 
+    def test_address_matching(self):
+        hit = lambda address, text: bool(scrape.address_pattern(address).search(scrape.fold(text)))
+        self.assertTrue(hit("Gunāra Astras iela 7, Rīga", "DUS Astras G.Astras iela 7, Rīga"))
+        self.assertTrue(hit("Brīvības gatve 297, Rīga", "Brivibas street 297, Rīga, LV-1006"))
+        self.assertFalse(hit("Krasta iela 7", "Krasta iela 78"))
+        self.assertFalse(hit("Brīvības iela 203", "Brīvības gatve 203"))
 
-class LiveMarkupTests(unittest.TestCase):
-    """Markup seen on letadegviela.lv on 2026-10-24: th labels, .ptip/.pct tooltips."""
-
-    @classmethod
-    def setUpClass(cls):
-        html = (ROOT / "tests" / "fixtures" / "live_2026-10-24.html").read_text(encoding="utf-8")
-        cls.page = scrape.parse_page(html, NOW)
-        cls.by_addr = {s["address"]: s for s in cls.page["stations"]}
-
-    def test_all_stations_found(self):
-        self.assertEqual(len(self.page["stations"]), 5)
-
-    def test_network_price_for_every_station(self):
-        st = self.by_addr["Augusta Deglava iela 51A, Rīga"]
-        self.assertEqual(st["fuels"]["95"], {"p": 1.884, "k": "network", "ch": "2026-10-24T12:01", "ago": 540})
-        self.assertEqual(st["fuels"]["diesel"]["p"], 1.994)
-
-    def test_station_price_and_chain_minimum(self):
-        own = self.by_addr["Krasta iela 47, Rīga"]["fuels"]["diesel"]
-        self.assertEqual((own["p"], own["k"], own["ago"]), (2.016, "station", 39))
-        other = self.by_addr["Other iela 1, Rīga"]["fuels"]["95"]
-        self.assertEqual((other["p"], other["k"]), (1.913, "min"))
-
-    def test_driver_price_and_single_station_brand(self):
-        lpg = self.by_addr["Brīvības gatve 386, Rīga"]["fuels"]["lpg"]
-        self.assertEqual((lpg["p"], lpg["k"], lpg["ch"]), (0.941, "user", "2026-10-07T14:34"))
-        solo = self.by_addr["Krasta iela 93"]["fuels"]["95"]
-        self.assertEqual((solo["p"], solo["k"]), (1.962, "user"))
+    def test_future_date_is_ignored(self):
+        self.assertIsNone(scrape.parse_date("Cenas spēkā no 10.12.2027.", date(2026, 12, 10)))
 
 
-class StatsTests(unittest.TestCase):
-    def test_exact_vs_estimate(self):
-        page = scrape.parse_page(HTML, NOW)
-        stats = scrape.scope_stats(page["stations"], NOW)
-        # Exact 95: Viada Saharova 1.847 (station) and Neste network 1.903.
-        self.assertEqual(stats["95"]["min"], 1.847)
-        self.assertEqual(stats["95"]["chain"], "viada")
-        self.assertEqual(stats["95"]["n"], 3)  # Saharova + 2 Neste stations
-        # LPG: the 07.10. driver price at Neste is 17 days old (still exact for LPG),
-        # and the Skanstes iela 48 price is the cheapest.
-        self.assertEqual(stats["lpg"]["min"], 0.905)
-        self.assertEqual(stats["lpg"]["n"], 2)
+class ReportTests(unittest.TestCase):
+    def setUp(self):
+        self.prices = run()
+        self.history = scrape.update_history(ROOT / "tests" / "_none.json", self.prices, NOW)
+        self.cur = self.history["days"]["2026-12-10"]["riga"]["95"]
 
-    def test_report_text(self):
-        page = scrape.parse_page(HTML, NOW)
-        page.update({"generated_at": "2026-10-24T06:00:00Z", "cities": [{"slug": "riga"}]})
-        for st in page["stations"]:
-            st["city"] = "riga"
-        for slug, chain in page["chains"].items():
-            chain.pop("prices", None)
-        history = scrape.update_history(ROOT / "tests" / "_none.json", page, NOW)
-        report = scrape.build_report(page, history, NOW)
-        self.assertEqual(report["fuels"]["95"]["price"], 1.847)
-        self.assertIn("1.847", report["text_ru"])
-        self.assertEqual(report["alerts"], [])  # no history yet, so nothing to compare with
+    def add_day(self, day, diff):
+        self.history["days"][day] = {"riga": {"95": {**self.cur, "min": round(self.cur["min"] + diff, 3)}}}
+
+    def test_report(self):
+        report = scrape.build_report(self.prices, self.history, NOW)
+        self.assertEqual((report["fuels"]["95"]["price"], report["fuels"]["95"]["chain"]), (1.547, "Viada"))
+        self.assertEqual(report["fuels"]["diesel"]["price"], 1.747)
+        self.assertEqual(report["alerts"], [])
 
     def test_alerts_on_drop_and_low(self):
-        page = scrape.parse_page(HTML, NOW)
-        page.update({"generated_at": "2026-10-24T06:00:00Z", "cities": [{"slug": "riga"}]})
-        for st in page["stations"]:
-            st["city"] = "riga"
-        for chain in page["chains"].values():
-            chain.pop("prices", None)
-        history = scrape.update_history(ROOT / "tests" / "_none.json", page, NOW)
-        today = NOW.strftime("%Y-%m-%d")
-        cur = history["days"][today]["riga"]["95"]
-        for i, (day, add) in enumerate([("2026-10-21", .05), ("2026-10-22", .04), ("2026-10-23", .03)]):
-            history["days"][day] = {"riga": {"95": {**cur, "min": round(cur["min"] + add, 3), "avg": cur["avg"]}}}
-        report = scrape.build_report(page, history, NOW)
+        for day, diff in (("2026-12-07", .05), ("2026-12-08", .04), ("2026-12-09", .03)):
+            self.add_day(day, diff)
+        report = scrape.build_report(self.prices, self.history, NOW)
         self.assertTrue(report["fuels"]["95"]["low30"])
-        self.assertIn("95", report["alerts"])
+        self.assertEqual(report["fuels"]["95"]["delta"], -.03)
         self.assertIn("минимум за 30 дней", report["text_ru"])
+
+    def test_no_comparison_after_a_gap(self):
+        self.add_day("2026-12-05", .03)
+        self.assertIsNone(scrape.build_report(self.prices, self.history, NOW)["fuels"]["95"]["delta"])
 
 
 if __name__ == "__main__":

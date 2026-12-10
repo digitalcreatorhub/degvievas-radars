@@ -70,7 +70,7 @@ const I18N = {
     yesterday: "вчера",
     changed: "изменена",
     fuels: { "95": "95", "98": "98", diesel: "Дизель", dplus: "Дизель+", lpg: "Автогаз", cng: "Метан (CNG)" },
-    source: "Источник цен: letadegviela.lv. Цены сетей публикуются по сети целиком, на конкретной станции они могут отличаться. Перед заправкой сверьтесь с табло.",
+    source: "Источник цен: официальные страницы Viada, Circle K и Virši. Сети публикуют свою самую низкую цену, на конкретной станции она может быть выше. Цен Neste и KOOL сейчас нет. Перед заправкой сверьтесь с табло.",
     install: "Установить",
     installText: "Откроется как обычное приложение, прямо с экрана телефона",
     installAndroid: "Откройте меню браузера (три точки) и выберите «Установить приложение»",
@@ -145,7 +145,7 @@ const I18N = {
     yesterday: "yesterday",
     changed: "changed",
     fuels: { "95": "95", "98": "98", diesel: "Diesel", dplus: "Diesel+", lpg: "Autogas (LPG)", cng: "CNG" },
-    source: "Price source: letadegviela.lv. Chains publish one price for the whole network, so a given station can differ. Check the pump display before filling.",
+    source: "Price source: the official pages of Viada, Circle K and Virši. Chains publish their lowest price, so a given station can be higher. Neste and KOOL prices are not available now. Check the pump display before filling.",
     install: "Install",
     installText: "Opens like a regular app, straight from your home screen",
     installAndroid: "Open the browser menu (three dots) and choose “Install app”",
@@ -220,7 +220,7 @@ const I18N = {
     yesterday: "vakar",
     changed: "mainīta",
     fuels: { "95": "95", "98": "98", diesel: "Dīzelis", dplus: "Dīzelis+", lpg: "Autogāze (LPG)", cng: "Dabasgāze (CNG)" },
-    source: "Cenu avots: letadegviela.lv. Tīklu cenas tiek publicētas visam tīklam, tāpēc konkrētā stacijā tās var atšķirties. Pirms uzpildes pārbaudiet cenu uz stacijas tablo.",
+    source: "Cenu avots: Viada, Circle K un Virši oficiālās lapas. Tīkli publicē savu zemāko cenu, tāpēc konkrētā stacijā tā var būt augstāka. Neste un KOOL cenas pašlaik nav pieejamas. Pirms uzpildes pārbaudiet cenu uz stacijas tablo.",
     install: "Instalēt",
     installText: "Atvērsies kā parasta lietotne tieši no telefona sākuma ekrāna",
     installAndroid: "Atveriet pārlūkprogrammas izvēlni (trīs punkti) un izvēlieties “Instalēt lietotni”",
@@ -472,7 +472,7 @@ function dayWord(cell) {
   const today = rigaToday();
   const y = new Date(Date.parse(today + "T00:00:00Z") - 864e5).toISOString().slice(0, 10);
   const when = d === today ? t("today") : d === y ? t("yesterday") : d.slice(8, 10) + "." + d.slice(5, 7);
-  return `${t("changed")} ${when} ${tm}`;
+  return `${t("changed")} ${when}${tm === "00:00" ? "" : " " + tm}`; // chain pages give a date without a time
 }
 
 /* ---------- animated digits ---------- */
@@ -571,6 +571,8 @@ function historyDelta(fuel = state.fuel) {
   if (!h) return null;
   const days = Object.keys(h.days).sort();
   if (days.length < 2) return null;
+  // after a gap in the data the previous record is not "yesterday"
+  if (Date.parse(days[days.length - 1]) - Date.parse(days[days.length - 2]) > 864e5) return null;
   const a = h.days[days[days.length - 1]]?.[state.city]?.[fuel];
   const b = h.days[days[days.length - 2]]?.[state.city]?.[fuel];
   if (!a || !b) return null;
