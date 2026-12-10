@@ -2,10 +2,10 @@
 """Degvielas Radars: collects fuel prices for Latvia and writes data/*.json.
 
 Sources: the public price pages of the fuel chains themselves (Viada, Circle K,
-Virši). One request per chain per run. A chain page lists the chain's LOWEST
+Virši, Straujupīte). One request per chain per run. A chain page lists the chain's LOWEST
 price for each fuel and the stations that have it, so those stations get an
 exact price ("station") and the other stations of the chain an estimate ("min").
-Chains without a readable price page (Neste, KOOL, Straujupīte) are not shown:
+Chains without a readable price page (Neste, KOOL) are not shown:
 an old price is worse than no price.
 
 Station coordinates come from scripts/stations.json. Output files:
@@ -70,6 +70,11 @@ SOURCES = {
         "labels": {"diesel fuel": "diesel", "95e gasoline": "95", "98e gasoline": "98", "lpg": "lpg"},
         "exact_days": 7,
     },
+    "straujupite": {
+        "url": "https://straujupite.lv/en/fuel-prices/",
+        "labels": {"petrol 95": "95", "diesel": "diesel"},
+        "exact_days": 7,
+    },
 }
 
 
@@ -109,6 +114,11 @@ DATE_RE = re.compile(r"(?:spēkā no|renewed|updated|atjaunotas?)\D{0,30}(\d{1,2
 VIRSI_PRODUCTS = r"(?:Diesel fuel|AD|95E Gasoline|98E Gasoline|CNG|CBG|LNG|LPG|AdBLUE|CCS|CHAdeMO|Electric)"
 VIRSI_RE = re.compile(
     rf"(?<!\w)({VIRSI_PRODUCTS})\s+(\d\.\d{{3}})(?:\s*(?:EUR|€)(?:/\w+)?)?\s+(.{{0,200}}?)(?=(?<!\w){VIRSI_PRODUCTS}(?!\w)|$)"
+)
+# Straujupīte: "Petrol 95 95 ... Fuel price 1,704 € <address>", repeated.
+STRAUJUPITE_RE = re.compile(
+    r"\b(Petrol 95|Diesel)\b(?:(?!Petrol|Fuel price).){0,60}?Fuel price:?\s*(\d[.,]\d{3})\s*€?\s*"
+    r"(.{0,200}?)(?=\bPetrol\b|\bDiesel\b|Prices may|Updated|$)"
 )
 STREET_TYPES = {
     "iela": "iela", "gatve": "gatve", "bulvaris": "bulvaris", "prospekts": "prospekts",
@@ -157,6 +167,8 @@ def parse_source(slug: str, html: str, today: date) -> dict:
     rows: list[tuple[str, str, str]] = []
     if slug == "virsi":
         rows = [m.groups() for m in VIRSI_RE.finditer(text)]
+    elif slug == "straujupite":
+        rows = [m.groups() for m in STRAUJUPITE_RE.finditer(text)]
     else:
         for tr in soup.select("tr"):
             cells = [squash(c.get_text(" ")) for c in tr.find_all(["td", "th"])]

@@ -67,12 +67,19 @@ class CollectTests(unittest.TestCase):
         self.assertEqual((cell["diesel"]["p"], cell["diesel"]["k"]), (1.834, "station"))
         self.assertEqual(station(fresh, "virsi", "Lubānas iela 102a")["fuels"]["lpg"]["k"], "network")
 
+    def test_straujupite(self):
+        cells = [s["fuels"] for s in self.prices["stations"] if s["chain"] == "straujupite"]
+        self.assertTrue(cells)
+        self.assertEqual({(c["95"]["p"], c["diesel"]["p"], c["95"]["ch"]) for c in cells},
+                         {(1.704, 1.814, "2026-12-07T00:00")})
+        self.assertTrue(all("lpg" not in c for c in cells))
+
     def test_dates(self):
         self.assertEqual(station(self.prices, "viada", "Krasta iela 78")["fuels"]["95"]["ch"], "2026-12-10T00:00")
         self.assertEqual(station(self.prices, "circle-k", "Krasta iela 47")["fuels"]["95"]["ch"], "2026-12-04T00:00")
 
     def test_chains_without_a_source_are_not_shown(self):
-        self.assertEqual({s["chain"] for s in self.prices["stations"]}, {"viada", "circle-k", "virsi"})
+        self.assertEqual({s["chain"] for s in self.prices["stations"]}, {"viada", "circle-k", "virsi", "straujupite"})
 
 
 class FailureTests(unittest.TestCase):
