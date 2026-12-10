@@ -1,0 +1,29 @@
+name: Probe Viada markup
+on:
+  push:
+    branches: [probe-viada]
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install -q beautifulsoup4
+      - run: |
+          python - <<'PY'
+          import re, sys
+          sys.path.insert(0, "scripts")
+          import scrape
+          h = scrape.fetch(scrape.SOURCES["viada"]["url"])
+          print("LEN", len(h), "tr", h.count("<tr"), "td", h.count("<td"), "table", h.count("<table"), "EUR", h.count("EUR"))
+          pos = [m.start() for m in re.finditer(r"\d[.,]\d{3}\s*(?:&nbsp;)?\s*(?:EUR|€)", h)]
+          print("PRICES", len(pos))
+          i = h.find("spēkā no")
+          print("DATE", repr(h[max(0, i-200):i+200]))
+          if pos:
+              print("BLOCK", h[max(0, pos[0]-1800):pos[0]+2500])
+          else:
+              print("AFTER", h[i:i+4000])
+          PY
