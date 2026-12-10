@@ -56,10 +56,7 @@ SOURCES = {
     "viada": {
         "url": "https://www.viada.lv/zemakas-degvielas-cenas/",
         "labels": {"95 multi fx": "95", "98 multi fx": "98", "d": "diesel",
-                   "d multi fx": "diesel", "gāze": "lpg",
-                   # the product can be only a picture: its file name is the label then
-                   "dus-multi_fx_95": "95", "dus-petrol_98_multi_fx": "98", "dus-d": "diesel",
-                   "dus-d_multi_fx": "diesel", "dus-gaze": "lpg"},
+                   "d multi fx": "diesel", "gāze": "lpg"},
         "exact_days": None,
     },
     "circle-k": {
@@ -160,20 +157,6 @@ def parse_date(text: str, today: date) -> str | None:
     return found.isoformat() if found <= today + timedelta(days=1) else None
 
 
-def cell_label(cell) -> str:
-    """Text of a product cell; if there is none, the file name of its picture
-    ('.../dus-d_multi_fx-300x80.png' -> 'dus-d_multi_fx')."""
-    text = squash(cell.get_text(" "))
-    if text:
-        return text
-    for img in cell.find_all("img"):
-        for attr in ("data-src", "data-lazy-src", "src"):
-            m = re.search(r"([^/]+?)(?:-\d+x\d+)?\.(?:png|jpe?g|webp|svg)(?:\?|$)", img.get(attr) or "", re.I)
-            if m:
-                return m.group(1)
-    return ""
-
-
 def parse_source(slug: str, html: str, today: date) -> dict:
     """-> {"date": "2026-12-10" | None, "offers": [{"fuel", "p", "where"}]}"""
     soup = BeautifulSoup(html, "html.parser")
@@ -186,12 +169,17 @@ def parse_source(slug: str, html: str, today: date) -> dict:
         rows = [m.groups() for m in VIRSI_RE.finditer(text)]
     elif slug == "straujupite":
         rows = [m.groups() for m in STRAUJUPITE_RE.finditer(text)]
+    elif slug == "viada":
+        for row in soup.select(".fuel-table__row"):
+            label, price = row.select_one(".fuel-table__fuel"), row.select_one(".fuel-table__price")
+            if label and price:
+                where = ", ".join(squash(a.get_text(" ")) for a in row.select(".fuel-table__address"))
+                rows.append((squash(label.get_text(" ")), squash(price.get_text(" ")), where))
     else:
         for tr in soup.select("tr"):
-            cells = tr.find_all(["td", "th"])
+            cells = [squash(c.get_text(" ")) for c in tr.find_all(["td", "th"])]
             if len(cells) >= 3:
-                rows.append((cell_label(cells[0]), squash(cells[1].get_text(" ")),
-                             " ".join(squash(c.get_text(" ")) for c in cells[2:])))
+                rows.append((cells[0], cells[1], " ".join(cells[2:])))
     offers = []
     for label, price_text, where in rows:
         fuel = labels.get(label.lower())
