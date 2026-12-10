@@ -1,5 +1,6 @@
 """The fixtures repeat the text and table order of the chain pages on 2026-12-10;
 the HTML tags around them are simplified."""
+import re
 import sys
 import unittest
 from datetime import date, datetime
@@ -97,6 +98,16 @@ class FailureTests(unittest.TestCase):
     def test_prices_of_the_old_source_are_never_reused(self):
         old = {"stations": [{**s, "fuels": {"95": {"p": 1.0, "k": "station"}}} for s in run()["stations"]]}
         self.assertNotIn("viada", {s["chain"] for s in run(previous=old, broken=["viada"])["stations"]})
+
+    def test_viada_products_as_pictures(self):
+        html = PAGES[scrape.SOURCES["viada"]["url"]]
+        for name, file in (("95 Multi FX plus", "dus-multi_fx_95_plus"), ("95 Multi FX", "dus-multi_fx_95"),
+                           ("D Multi FX", "dus-d_multi_fx"), ("D", "dus-d")):
+            html = re.sub(rf"<td><img[^>]*>{name}</td>",
+                          f'<td><img src="https://www.viada.lv/wp-content/uploads/2026/09/{file}.png"></td>', html)
+        offers = scrape.parse_source("viada", html, NOW.date())["offers"]
+        self.assertEqual([(o["fuel"], o["p"]) for o in offers],
+                         [("95", 1.547), ("98", 1.722), ("diesel", 1.884), ("diesel", 1.747), ("lpg", 1.117)])
 
     def test_all_failed_is_an_error(self):
         with self.assertRaises(RuntimeError):
