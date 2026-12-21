@@ -291,6 +291,12 @@ h3 { font: 700 18px/1.1 var(--num); margin: 22px 0 4px; }
 .oil b { display: block; font: 700 28px/1 var(--num); margin: 4px 0; }
 .oil small { color: var(--mute); }
 .oil .up { color: var(--bad); } .oil .down { color: var(--good); }
+.oil.fc { grid-template-columns: 1fr; }
+.fc .fc-t { font: 800 24px/1.15 var(--num); margin: 0 0 6px; }
+.fc-up .fc-t { color: var(--bad); } .fc-down .fc-t { color: var(--good); }
+.fc .fc-x { margin: 0 0 10px; line-height: 1.45; }
+.fc small { display: block; margin-top: 4px; }
+.fc .fc-n { font-size: 12px; opacity: .8; }
 
 .empty { margin-top: 24px; padding: 20px; border: 1px dashed var(--line); border-radius: 18px; }
 .empty b { display: block; font: 700 20px/1.2 var(--num); margin-bottom: 6px; }

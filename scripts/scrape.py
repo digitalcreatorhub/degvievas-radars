@@ -14,6 +14,7 @@ Station coordinates come from scripts/stations.json. Output files:
   data/history.json  one record per day per scope (min / avg per fuel)
   data/report.json   the morning report (cheapest today vs yesterday)
   data/oil.json      Brent / WTI / EURUSD from Yahoo Finance (best effort)
+  data/forecast.json price outlook: where pump prices are likely to go, from the Brent trend
 
 Only the standard library plus beautifulsoup4 is used.
 """
@@ -388,7 +389,8 @@ FUEL_NAME_RU = {
 }
 
 
-def build_report(prices: dict, history: dict, now: datetime, scope: str = "riga") -> dict:
+def build_report(prices: dict, history: dict, now: datetime, scope: str = "riga",
+                 forecast: dict | None = None) -> dict:
     today = now.strftime("%Y-%m-%d")
     days = sorted(d for d in history["days"] if d < today)
     # After a gap in the data "yesterday" does not exist, so there is nothing to compare with.
@@ -436,6 +438,11 @@ def build_report(prices: dict, history: dict, now: datetime, scope: str = "riga"
         "fuels": fuels,
         "alerts": alerts,
         "text_ru": report_text(fuels),
+        "forecast": {
+            "signal": forecast["signal"],
+            "title_ru": forecast["title"]["ru"],
+            "text_ru": forecast["text"]["ru"],
+        } if forecast else None,
     }
 
 
@@ -495,6 +502,29 @@ def yahoo_chart(symbol: str) -> dict | None:
         return None
 
 
+def yahoo_daily(symbol: str, rng: str = "3mo") -> list | None:
+    """Daily closes as [["YYYY-MM-DD", close], ...], oldest first."""
+    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}?range={rng}&interval=1d"
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        result = data["chart"]["result"][0]
+        out = []
+        for ts, c in zip(result["timestamp"], result["indicators"]["quote"][0]["close"]):
+            if c is None:
+                continue
+            d = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d")
+            if out and out[-1][0] == d:
+                out[-1][1] = round(c, 3)
+            else:
+                out.append([d, round(c, 3)])
+        return out[-70:]
+    except Exception as exc:  # noqa: BLE001 - best effort, never fail the run
+        print(f"warn: yahoo daily {symbol}: {exc}", file=sys.stderr)
+        return None
+
+
 def fetch_oil() -> dict | None:
     brent, wti, fx = yahoo_chart("BZ=F"), yahoo_chart("CL=F"), yahoo_chart("EURUSD=X")
     if not (brent and wti):
@@ -504,6 +534,108 @@ def fetch_oil() -> dict | None:
         "eurusd": fx["price"] if fx else None,
         "brent": brent,
         "wti": wti,
+        "daily": {"brent": yahoo_daily("BZ=F"), "eurusd": yahoo_daily("EURUSD=X")},
+    }
+
+
+# --------------------------------------------------------------- forecast
+#
+# Pump prices follow crude oil with a delay: wholesale prices react within days and the
+# stations pass them on over roughly one to two weeks (rises usually faster than falls).
+# So the pumps of today reflect Brent of about 6-12 days ago, and the gap between that
+# and Brent now is the change that is probably still on its way to the stations.
+# A barrel is 159 litres and VAT (21 %) is added on top; excise is fixed per litre.
+
+LITRES_PER_BARREL = 158.987
+VAT = 1.21
+FC_MIN_CENTS = 1.5   # smaller expected moves are noise
+FC_MIN_WEEK_PCT = 2.0  # and Brent must have really moved over the week
+
+
+def _brent_eur(oil: dict) -> list:
+    daily = (oil or {}).get("daily") or {}
+    brent = daily.get("brent") or []
+    fx = dict((d, v) for d, v in (daily.get("eurusd") or []))
+    last_fx = oil.get("eurusd") or (list(fx.values())[-1] if fx else None)
+    out, cur = [], None
+    for d, usd in brent:
+        cur = fx.get(d, cur)
+        rate = cur or last_fx
+        if rate:
+            out.append((d, usd / rate))
+    return out
+
+
+def _cents_ru(n: int) -> str:
+    if n % 10 == 1 and n % 100 != 11:
+        return "цент"
+    if 2 <= n % 10 <= 4 and not 12 <= n % 100 <= 14:
+        return "цента"
+    return "центов"
+
+
+def build_forecast(oil: dict | None, now: datetime) -> dict | None:
+    series = _brent_eur(oil or {})
+    if len(series) < 12:
+        return None
+    today = now.date()
+
+    def at_or_before(days_back: int):
+        limit = (today - timedelta(days=days_back)).isoformat()
+        vals = [v for d, v in series if d <= limit]
+        return vals[-1] if vals else None
+
+    now_b = series[-1][1]
+    week_b = at_or_before(7)
+    lo_lim, hi_lim = (today - timedelta(days=12)).isoformat(), (today - timedelta(days=6)).isoformat()
+    priced_in = [v for d, v in series if lo_lim <= d <= hi_lim]
+    if not week_b or not priced_in:
+        return None
+    week_pct = (now_b / week_b - 1) * 100
+    pending_c = (now_b - sum(priced_in) / len(priced_in)) / LITRES_PER_BARREL * VAT * 100
+    if pending_c >= FC_MIN_CENTS and week_pct >= FC_MIN_WEEK_PCT:
+        signal = "up"
+    elif pending_c <= -FC_MIN_CENTS and week_pct <= -FC_MIN_WEEK_PCT:
+        signal = "down"
+    else:
+        signal = "flat"
+    mag = min(abs(pending_c), 15)
+    lo = max(1, int(round(mag * 0.6)))
+    hi = max(lo + 1, int(round(mag * 1.2)))
+    wp = abs(week_pct)
+    if signal == "up":
+        title = {"ru": "Заправьтесь сейчас", "en": "Fill up now", "lv": "Uzpildiet tagad"}
+        text = {
+            "ru": f"Нефть за неделю подорожала на {wp:.0f}%. Обычно через 3–10 дней это доходит до заправок: ожидаем рост примерно на {lo}–{hi} {_cents_ru(hi)} за литр.",
+            "en": f"Crude oil is up {wp:.0f}% this week. Pumps usually follow within 3–10 days: expect about {lo}–{hi} cents more per litre.",
+            "lv": f"Nafta nedēļas laikā sadārdzinājusies par {wp:.0f}%. Parasti pēc 3–10 dienām tas nonāk līdz degvielas stacijām: gaidāms kāpums par aptuveni {lo}–{hi} centiem litrā.",
+        }
+    elif signal == "down":
+        title = {"ru": "Можно подождать", "en": "You can wait", "lv": "Var pagaidīt"}
+        text = {
+            "ru": f"Нефть за неделю подешевела на {wp:.0f}%. Через 3–10 дней цены на заправках, скорее всего, снизятся примерно на {lo}–{hi} {_cents_ru(hi)}. Если бак не пустой, заправляйтесь позже.",
+            "en": f"Crude oil is down {wp:.0f}% this week. Pump prices will probably drop by about {lo}–{hi} cents within 3–10 days. If the tank is not empty, fill up later.",
+            "lv": f"Nafta nedēļas laikā kļuvusi lētāka par {wp:.0f}%. Pēc 3–10 dienām cenas stacijās, visticamāk, samazināsies par aptuveni {lo}–{hi} centiem. Ja bāka nav tukša, uzpildiet vēlāk.",
+        }
+    else:
+        sign = "+" if week_pct >= 0 else "−"
+        title = {"ru": "Резких изменений не ждём", "en": "No big change expected", "lv": "Lielas izmaiņas nav gaidāmas"}
+        text = {
+            "ru": f"Нефть за неделю {sign}{wp:.1f}%. Сильных скачков цен на заправках в ближайшие дни не видно — заправляйтесь там, где дешевле сегодня.",
+            "en": f"Crude oil {sign}{wp:.1f}% this week. No big jumps at the pumps are in sight — fill up wherever it is cheapest today.",
+            "lv": f"Nafta nedēļas laikā {sign}{wp:.1f}%. Tuvākajās dienās lieli cenu lēcieni stacijās nav redzami — uzpildiet tur, kur šodien ir lētāk.",
+        }
+    return {
+        "schema": 1,
+        "generated_at": now.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "signal": signal,
+        "brent_eur": round(now_b, 2),
+        "week_pct": round(week_pct, 1),
+        "pending_c": round(pending_c, 1),
+        "range_c": [lo, hi] if signal != "flat" else None,
+        "series": [round(v, 2) for _, v in series[-30:]],
+        "title": title,
+        "text": text,
     }
 
 
@@ -530,15 +662,24 @@ def main() -> int:
     write_json(prices_path, prices)
     history = update_history(DATA / "history.json", prices, now)
     write_json(DATA / "history.json", history)
-    write_json(DATA / "report.json", build_report(prices, history, now))
 
     oil = fetch_oil()
     if oil:
         write_json(DATA / "oil.json", oil)
+    elif (DATA / "oil.json").exists():
+        try:
+            oil = json.loads((DATA / "oil.json").read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            oil = None
+    forecast = build_forecast(oil, now)
+    if forecast:
+        write_json(DATA / "forecast.json", forecast)
+    write_json(DATA / "report.json", build_report(prices, history, now, forecast=forecast))
 
     print(
         f"ok: {len(prices['stations'])} stations, {len(prices['cities'])} cities, "
-        f"{len(prices['areas'])} areas, failed={prices['failed_chains']}, oil={'yes' if oil else 'no'}"
+        f"{len(prices['areas'])} areas, failed={prices['failed_chains']}, oil={'yes' if oil else 'no'}, "
+        f"forecast={forecast['signal'] if forecast else 'no'}"
     )
     return 0
 

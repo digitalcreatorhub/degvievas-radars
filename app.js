@@ -57,6 +57,9 @@ const I18N = {
     min_s: "минимум",
     avg_s: "средняя",
     oilH: "Нефть",
+    fcH: "Прогноз цен",
+    fcNote: "По цене нефти Brent за 30 дней. Это прогноз, а не гарантия.",
+    fcWeek: "за 7 дней",
     barrel: "за баррель",
     vsYest: "К вчерашнему дню",
     same: "без изменений",
@@ -132,6 +135,9 @@ const I18N = {
     min_s: "lowest",
     avg_s: "average",
     oilH: "Crude oil",
+    fcH: "Price outlook",
+    fcNote: "Based on 30 days of Brent crude. An outlook, not a guarantee.",
+    fcWeek: "in 7 days",
     barrel: "per barrel",
     vsYest: "Versus yesterday",
     same: "no change",
@@ -207,6 +213,9 @@ const I18N = {
     min_s: "zemākā",
     avg_s: "vidējā",
     oilH: "Jēlnafta",
+    fcH: "Cenu prognoze",
+    fcNote: "Pēc Brent naftas cenas 30 dienās. Tā ir prognoze, nevis garantija.",
+    fcWeek: "7 dienās",
     barrel: "par barelu",
     vsYest: "Salīdzinot ar vakardienu",
     same: "bez izmaiņām",
@@ -375,7 +384,7 @@ const state = {
   loading: false,
   locating: false,
   installed: false,
-  data: null, history: null, oil: null,
+  data: null, history: null, oil: null, forecast: null,
   mapMode: store.get("mapmode", "all"),
   mapView: store.get("mapview", "map"),
   cmp: [], cmpOpen: false,
@@ -986,10 +995,24 @@ function renderOil() {
   return `<h2>${t("oilH")}</h2><div class="oil">${card("Brent", o.brent, "brent")}${card("WTI", o.wti, "wti")}</div>`;
 }
 
+function renderForecast() {
+  const f = state.forecast;
+  if (!f || !f.title) return "";
+  const lang = ["ru", "en", "lv"].includes(state.lang) ? state.lang : "en";
+  const up = f.signal === "up", down = f.signal === "down";
+  const wk = `${f.week_pct >= 0 ? "▲ +" : "▼ −"}${Math.abs(f.week_pct).toFixed(1)}% ${t("fcWeek")}`;
+  return `<h2>${t("fcH")}</h2><div class="oil fc fc-${f.signal}"><div>
+    <b class="fc-t">${esc(f.title[lang])}</b>
+    <p class="fc-x">${esc(f.text[lang])}</p>
+    ${spark(f.series, f.week_pct >= 0)}
+    <small>Brent ${f.brent_eur.toFixed(2)} € ${t("barrel")} · <span class="${f.week_pct >= 0 ? "up" : "down"}">${wk}</span></small>
+    <small class="fc-n">${t("fcNote")}</small></div></div>`;
+}
+
 function renderPrices() {
   const rows = rowsFor();
   return `${renderInstall()}
-    <div class="left">${renderBoard()}${renderHero(rows)}${renderCalc(rows)}</div>
+    <div class="left">${renderBoard()}${renderHero(rows)}<div class="rv">${renderForecast()}</div>${renderCalc(rows)}</div>
     <div class="right">${renderFilters()}${renderFavs()}${renderList(rows)}<div class="rv">${renderChains()}</div><div class="rv">${renderTrend()}</div><div class="rv">${renderOil()}</div></div>`;
 }
 
@@ -1393,10 +1416,11 @@ async function getJson(name, bust) {
 async function load(bust = false, anim = true, keepBusy = false) {
   state.loading = true;
   render(false);
-  const [data, history, oil] = await Promise.allSettled([getJson("prices", bust), getJson("history", bust), getJson("oil", bust)]);
+  const [data, history, oil, forecast] = await Promise.allSettled([getJson("prices", bust), getJson("history", bust), getJson("oil", bust), getJson("forecast", bust)]);
   if (data.status === "fulfilled") state.data = data.value;
   if (history.status === "fulfilled") state.history = history.value;
   if (oil.status === "fulfilled") state.oil = oil.value;
+  if (forecast.status === "fulfilled") state.forecast = forecast.value;
   if (state.data && state.city !== "all" && !state.data.cities.some((c) => c.slug === state.city)) state.city = "riga";
   if (keepBusy) { render(false); await new Promise((r) => setTimeout(r, 700)); }
   state.loading = false;

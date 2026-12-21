@@ -154,3 +154,42 @@ class ReportTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ForecastTests(unittest.TestCase):
+    NOW = datetime(2026, 12, 21, 16, 0, tzinfo=scrape.RIGA_TZ)
+
+    def oil(self, closes):
+        start = date(2026, 11, 22)
+        days = [(start + scrape.timedelta(days=i)).isoformat() for i in range(len(closes))]
+        return {"eurusd": 1.07, "daily": {"brent": [[d, c] for d, c in zip(days, closes)],
+                                          "eurusd": [[d, 1.07] for d in days]}}
+
+    def test_rising_oil_says_fill_up_now(self):
+        closes = [80.0] * 20 + [80, 81, 83, 85, 86, 87, 88, 89, 90, 91]
+        f = scrape.build_forecast(self.oil(closes), self.NOW)
+        self.assertEqual(f["signal"], "up")
+        self.assertGreater(f["pending_c"], 1.5)
+        self.assertEqual(f["title"]["ru"], "Заправьтесь сейчас")
+        lo, hi = f["range_c"]
+        self.assertLess(lo, hi)
+
+    def test_falling_oil_says_wait(self):
+        closes = [90.0] * 20 + [90, 89, 87, 85, 84, 83, 82, 81, 80, 79]
+        f = scrape.build_forecast(self.oil(closes), self.NOW)
+        self.assertEqual(f["signal"], "down")
+        self.assertIsNotNone(f["range_c"])
+
+    def test_flat_oil_is_calm(self):
+        closes = [85.0, 85.3, 84.8] * 10
+        f = scrape.build_forecast(self.oil(closes), self.NOW)
+        self.assertEqual(f["signal"], "flat")
+        self.assertIsNone(f["range_c"])
+
+    def test_no_daily_data_gives_no_forecast(self):
+        self.assertIsNone(scrape.build_forecast({"eurusd": 1.07}, self.NOW))
+        self.assertIsNone(scrape.build_forecast(None, self.NOW))
+
+    def test_russian_cents_grammar(self):
+        self.assertEqual([scrape._cents_ru(n) for n in (1, 2, 4, 5, 11, 12, 21)],
+                         ["цент", "цента", "цента", "центов", "центов", "центов", "цент"])
